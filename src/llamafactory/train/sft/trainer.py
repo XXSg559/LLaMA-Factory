@@ -31,6 +31,10 @@ from ...extras.packages import is_transformers_version_greater_than
 from ..callbacks import SaveProcessorCallback
 from ..trainer_utils import create_custom_optimizer, create_custom_scheduler
 
+import torch
+import torch.nn.functional as F
+from transformers.trainer import _is_peft_model
+
 
 if TYPE_CHECKING:
     from torch.utils.data import Dataset
@@ -97,11 +101,232 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
             return torch.utils.data.SequentialSampler(self.train_dataset)
 
         return super()._get_train_sampler(*args, **kwargs)
-
     @override
-    def compute_loss(self, model, inputs, *args, **kwargs):
-        return super().compute_loss(model, inputs, *args, **kwargs)
+    def get_batch_samples(self, epoch_iterator, num_batches, device):
+        
+        batch_samples, num_items_in_batch = super().get_batch_samples(epoch_iterator, num_batches, device)
 
+        batch_samples = []
+        num_items_in_batch = None
+
+        for _ in range(num_batches):
+            try:
+                batch_samples.append(next(epoch_iterator))
+            except StopIteration:
+                break
+
+        count_num_items_in_batch = (
+            len(batch_samples) > 0
+            and "labels" in batch_samples[0]
+            and (
+                # num_items_in_batch is passed to model forward
+                # https://github.com/huggingface/transformers/blob/v4.49.0/src/transformers/trainer.py#L3757
+                self.model_accepts_loss_kwargs
+                # num_items_in_batch is passed to compute_loss_func
+                # https://github.com/huggingface/transformers/blob/v4.49.0/src/transformers/trainer.py#L3773
+                or self.compute_loss_func is not None
+                # num_items_in_batch is also verified if (self.model_accepts_loss_kwargs or self.compute_loss_func)
+                # https://github.com/huggingface/transformers/blob/v4.49.0/src/transformers/trainer.py#L3790
+            )
+        )
+        if count_num_items_in_batch:
+            try:
+                total_sum_for_batch = 0 # 使用一个新变量来累加
+                
+                # 核心逻辑：遍历所有的 micro-batch
+                for batch in batch_samples:
+                    # logger.info_rank0(f"{batch.keys()}")
+                    # 检查当前这个 micro-batch 是否有权重
+                    if "weight" in batch and batch["weight"] is not None:
+                        # --- A. 有权重的情况 ---
+                        weights = batch["weight"]
+                        labels = batch["labels"]
+                        
+                        # 创建掩码，确保只计算有效token
+                        mask = (labels != -100)
+                        
+                        if weights.dim() > 1: # 逐token权重 (2D)
+                            # 只对有效token位置的权重求和
+                            total_sum_for_batch += weights[mask].sum()
+                        else: # 样本级权重 (1D)
+                            num_tokens_per_sample = mask.sum(dim=1)
+                            weight_sum_per_sample = weights.to(num_tokens_per_sample.device) * num_tokens_per_sample
+                            total_sum_for_batch += weight_sum_per_sample.sum()
+
+                    else:
+                        # --- B. 没有权重的情况 ---
+                        # 直接计算有效token的数量
+                        total_sum_for_batch += (batch["labels"].ne(-100)).sum()
+                
+                # 将最终计算出的总和赋值给 num_items_in_batch
+                num_items_in_batch = total_sum_for_batch
+
+            except (TypeError, AttributeError, KeyError) as e:
+                # 增加更具体的错误捕获
+                print(f"Warning: Failed to compute weighted num_items_in_batch. Error: {e}")
+                num_items_in_batch = None # 出错时回退
+
+        if num_items_in_batch is not None:
+            if self.args.average_tokens_across_devices:
+                num_items_in_batch = self.accelerator.gather(num_items_in_batch).sum()
+
+            if torch.is_tensor(num_items_in_batch):
+                num_items_in_batch = num_items_in_batch.to(device)
+
+                if self.args.n_gpu > 1 and num_items_in_batch.dim() == 0:
+                    # In the DataParallel case, convert the scalar tensor into a 1-dim tensor
+                    num_items_in_batch = num_items_in_batch.unsqueeze(0)
+        import json
+        for i in range(batch['labels'].shape[0]):
+            last_valid_token_idx = (batch['labels'][i] != -100).nonzero(as_tuple=True)[0].max()
+            padding_start_idx = last_valid_token_idx + 1
+            logger.info_rank0(f"\n\n\n\n")
+            logger.info_rank0(f"Sample {i}: Last valid token index: {last_valid_token_idx}, Padding start index: {padding_start_idx}")
+            
+            logger.info_rank0(f"Sample {i}: Last Weight: {batch['weight'][i, last_valid_token_idx] if last_valid_token_idx < batch['weight'].shape[1] else 'N/A'}")
+            logger.info_rank0(f"Sample {i}: Padding Weight: {batch['weight'][i, padding_start_idx:] if padding_start_idx < batch['weight'].shape[1] else 'N/A'}")
+            logger.info_rank0(f"\n\n\n\n")
+            if self.state.global_step == 0 and self.accelerator.is_main_process:
+                output_dir = "/afh/debug_alignment_logs" # 建议用一个更具描述性的目录名
+                os.makedirs(output_dir, exist_ok=True)
+                
+                logger.info_rank0({"message": f"Saving alignment debug files to {output_dir}"})
+                
+                
+                for i in range(batch['labels'].shape[0]):
+                    file_path = os.path.join(output_dir, f"sample_{i}_batch_0_step_0.json")
+                    with open(file_path, "w") as f:
+                        json.dump({
+                        "labels": batch["labels"][i].tolist(),
+                        "weight": batch["weight"][i].tolist(), # 假设weights键存在
+                        }, f, indent=2)
+
+            # 验证最后一个有效token的权重不是0 (除非样本权重本身是0)
+            if batch["weight"][i, last_valid_token_idx] == 0:
+                logger.info_rank0(f"Warning: Weight for the last valid token in sample {i} is zero.")
+                
+            # 验证padding区域的权重都是0
+            if padding_start_idx < batch["weight"].shape[1]:
+                assert torch.all(batch["weight"][i, padding_start_idx:] == 0), \
+                    f"Weights in padding area are not zero for sample {i}!"
+        return None, None
+        return batch_samples, num_items_in_batch
+    
+    @override
+    def compute_loss(self, model, inputs,return_outputs=False, num_items_in_batch=None, *args, **kwargs):
+
+        # inputs_for_first_call = inputs.copy()
+        # original_labels = inputs.get("labels")
+        # res_1 = super().compute_loss(model, inputs_for_first_call,return_outputs,num_items_in_batch, *args, **kwargs)
+        # inputs["labels"] = original_labels
+
+        def custom_weighted_loss(
+            outputs,
+            labels,
+            num_items_in_batch: Optional[torch.Tensor] = None,
+            ignore_index: int = -100,
+            shift_labels: Optional[torch.Tensor] = None,
+            **kwargs,
+        ):
+            weight = kwargs.get("weight", None)
+            # mask = kwargs.get("attention_mask", None)
+            # logger.info_rank0(f"Weight: {weight}, Mask: {mask}, Labels: {labels}")
+            # logger.info_rank0(f"Weight_shape: {weight.shape}, Mask_shape: {mask.shape}, Labels_shape: {labels.shape}")
+            logits = outputs["logits"] if isinstance(outputs, dict) else outputs[0]
+            logits = logits.float()
+
+            vocab_size = logits.shape[-1]
+            bsz = logits.shape[0]
+
+            if shift_labels is None:
+                # Shift so that tokens < n predict n
+                labels = F.pad(labels, (0, 1), value=ignore_index)
+                shift_labels = labels[..., 1:].contiguous()
+
+            # Flatten the tokens
+            logits = logits.view(-1, vocab_size)
+            shift_labels = shift_labels.view(-1)
+
+
+
+            reduction = "none" if num_items_in_batch is not None else "mean"
+            loss = F.cross_entropy(logits, shift_labels, ignore_index=ignore_index, reduction=reduction)
+            if reduction == "none":
+                if torch.is_tensor(num_items_in_batch):
+                    num_items_in_batch = num_items_in_batch.to(loss.device)
+                # num_valid_tokens = (shift_labels != ignore_index).sum()
+                # logger.info_rank0(f"weight: {weight}, num_items_in_batch: {num_items_in_batch},num_valid_tokens: {num_valid_tokens}")
+                if weight is not None:
+                    loss = loss.view(bsz, -1)
+                    if weight.dim() == 1:
+                        weight = weight.unsqueeze(1)
+                    # test_weight = torch.ones_like(weight)
+                    # loss = loss * test_weight
+                    loss = loss * weight
+                    loss = loss.sum()
+                    loss = loss / num_items_in_batch
+                else:
+                    loss = loss.sum() / num_items_in_batch
+
+            return loss
+
+        self.compute_loss_func = custom_weighted_loss
+        if (self.label_smoother is not None or self.compute_loss_func is not None) and "labels" in inputs:
+            labels = inputs.pop("labels")
+        else:
+            labels = None
+        if self.model_accepts_loss_kwargs:
+            loss_kwargs = {}
+            if num_items_in_batch is not None:
+                loss_kwargs["num_items_in_batch"] = num_items_in_batch
+            inputs = {**inputs, **loss_kwargs}
+        # logger.info_rank0(f"Inputs: {inputs.keys()}")
+        # ['input_ids', 'attention_mask', 'weight', 'num_items_in_batch']
+        outputs = model(**inputs)
+        # Save past state if it exists
+        # TODO: this needs to be fixed and made cleaner later.
+        if self.args.past_index >= 0:
+            self._past = outputs[self.args.past_index]
+
+        if labels is not None:
+            unwrapped_model = self.accelerator.unwrap_model(model)
+            if _is_peft_model(unwrapped_model):
+                model_name = unwrapped_model.base_model.model._get_name()
+            else:
+                model_name = unwrapped_model._get_name()
+            # User-defined compute_loss function
+            if self.compute_loss_func is not None:
+                loss = self.compute_loss_func(outputs, labels, **inputs)
+            elif model_name in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES.values():
+                loss = self.label_smoother(outputs, labels, shift_labels=True)
+            else:
+                loss = self.label_smoother(outputs, labels)
+        else:
+            if isinstance(outputs, dict) and "loss" not in outputs:
+                raise ValueError(
+                    "The model did not return a loss from the inputs, only the following keys: "
+                    f"{','.join(outputs.keys())}. For reference, the inputs it received are {','.join(inputs.keys())}."
+                )
+            # We don't use .loss here since the model may return tuples instead of ModelOutput.
+            loss = outputs["loss"] if isinstance(outputs, dict) else outputs[0]
+
+        if (
+                self.args.average_tokens_across_devices
+                and (self.model_accepts_loss_kwargs or self.compute_loss_func)
+                and num_items_in_batch is not None
+        ):
+            loss *= self.accelerator.num_processes
+
+        res_2 = loss
+        # self.compute_loss_func = None
+        # logger.info_rank0(f"Loss_1: {res_1}, Loss_2: {res_2}")
+        # logger.info_rank0(f"Loss: {res_2}")
+        return res_2
+
+        
+    
+
+            
     @override
     def prediction_step(
         self,

@@ -111,7 +111,7 @@ class SupervisedDatasetProcessor(DatasetProcessor):
             model_inputs["images"].append(examples["_images"][i])
             model_inputs["videos"].append(examples["_videos"][i])
             model_inputs["audios"].append(examples["_audios"][i])
-
+            model_inputs["weight"].append(examples["_weight"][i] if examples["_weight"][i] is not None else 1.0)
         return model_inputs
 
     def print_data_example(self, example: dict[str, list[int]]) -> None:
@@ -130,6 +130,7 @@ class PackedSupervisedDatasetProcessor(SupervisedDatasetProcessor):
         # and labels with format `<ignore> ... <ignore> Y1 <eos> <ignore> ... <ignore> Y2 <eos>`
         valid_num = 0
         batch_input_ids, batch_labels, batch_images, batch_videos, batch_audios = [], [], [], [], []
+        batch_weights = []
         lengths = []
         length2indexes = defaultdict(list)
         for i in range(len(examples["_prompt"])):
@@ -159,6 +160,9 @@ class PackedSupervisedDatasetProcessor(SupervisedDatasetProcessor):
                 batch_images.append(examples["_images"][i] or [])
                 batch_videos.append(examples["_videos"][i] or [])
                 batch_audios.append(examples["_audios"][i] or [])
+                batch_weights.append(
+                    examples["_weight"][i] if examples["_weight"][i] is not None else 1.0
+                )
                 valid_num += 1
 
         model_inputs = defaultdict(list)
@@ -166,6 +170,7 @@ class PackedSupervisedDatasetProcessor(SupervisedDatasetProcessor):
         for knapsack in knapsacks:
             packed_input_ids, packed_attention_masks, packed_position_ids, packed_labels = [], [], [], []
             packed_images, packed_videos, packed_audios = [], [], []
+            packed_weights, weights = [], []
             for i, length in enumerate(knapsack):
                 index = length2indexes[length].pop()
                 packed_input_ids += batch_input_ids[index]
@@ -174,6 +179,7 @@ class PackedSupervisedDatasetProcessor(SupervisedDatasetProcessor):
                 packed_images += batch_images[index]
                 packed_videos += batch_videos[index]
                 packed_audios += batch_audios[index]
+                packed_weights.append(batch_weights[index]) 
                 if self.data_args.neat_packing:
                     packed_attention_masks += [i + 1] * len(batch_input_ids[index])  # start from 1
                 else:
@@ -191,6 +197,8 @@ class PackedSupervisedDatasetProcessor(SupervisedDatasetProcessor):
 
             if len(packed_input_ids) != self.data_args.cutoff_len + 1:
                 raise ValueError("The length of packed example should be identical to the cutoff length.")
+            
+            weights = [packed_weights[m-1] if m > 0 else 0 for m in packed_attention_masks]
 
             model_inputs["input_ids"].append(packed_input_ids)
             model_inputs["attention_mask"].append(packed_attention_masks)
@@ -199,5 +207,6 @@ class PackedSupervisedDatasetProcessor(SupervisedDatasetProcessor):
             model_inputs["images"].append(packed_images or None)
             model_inputs["videos"].append(packed_videos or None)
             model_inputs["audios"].append(packed_audios or None)
+            model_inputs["weight"].append(weights or None)
 
         return model_inputs

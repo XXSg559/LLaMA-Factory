@@ -1,0 +1,52 @@
+### model Qwen/Qwen3-0.6B deepseek-ai/deepseek-coder-6.7b-base
+model_name_or_path: Qwen/Qwen3-0.6B
+trust_remote_code: true
+
+### method
+stage: sft
+do_train: true
+finetuning_type: full
+deepspeed: /afh/code/LLaMA-Factory/examples/deepspeed/ds_z2_config.json  # choices: [ds_z0_config.json, ds_z2_config.json, ds_z3_config.json]
+
+### dataset
+dataset: data_with_ppl
+dataset_dir: /afh/data
+template: qwen3 #deepseekcoder qwen3
+cutoff_len: 2048
+# max_samples: 1000
+overwrite_cache: true
+preprocessing_num_workers: 64
+dataloader_num_workers: 0
+
+### output
+output_dir: /afh/saves/reweight_2
+logging_steps: 1
+save_steps: 10000
+plot_loss: false
+overwrite_output_dir: false
+save_only_model: false
+report_to: none  # choices: [none, wandb, tensorboard, swanlab, mlflow]
+
+### train
+per_device_train_batch_size: 32
+gradient_accumulation_steps: 2
+learning_rate: 14.0e-5
+num_train_epochs: 3.0
+lr_scheduler_type: cosine
+warmup_ratio: 0.2
+fp16: true
+ddp_timeout: 180000000
+log_on_each_node: false
+resume_from_checkpoint: null
+gradient_checkpointing: true
+flash_attn: "fa2"
+seed: 42
+neat_packing: true
+
+
+### eval
+# eval_dataset: warrior_eval_dataset
+#val_size: 0.1
+#per_device_eval_batch_size: 32
+#eval_strategy: steps
+#eval_steps: 25

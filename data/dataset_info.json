@@ -714,5 +714,32 @@
       "prompt": "content"
     },
     "folder": "python"
+  },
+  "warrior_train":{
+    "file_name": "warrior_train.json",
+    "columns": {
+      "prompt": "instruction",
+      "response": "output",
+      "query": "query",
+      "weight": "weight"
+    }
+  },
+  "warrior_test":{
+    "file_name": "warrior_train.json",
+    "columns": {
+      "prompt": "instruction",
+      "response": "output",
+      "query": "query",
+      "weight": "weight"
+    }
+  },
+  "warrior_all":{
+    "file_name": "warrior_train.json",
+    "columns": {
+      "prompt": "instruction",
+      "response": "output",
+      "query": "query",
+      "weight": "weight"
+    }
   }
 }
