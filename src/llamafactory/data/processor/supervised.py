@@ -89,6 +89,7 @@ class SupervisedDatasetProcessor(DatasetProcessor):
         # build inputs with format `<bos> X Y <eos>` and labels with format `<ignore> ... <ignore> Y <eos>`
         # for multiturn examples, we only mask the prompt part in each prompt-response pair.
         model_inputs = defaultdict(list)
+        has_ref_lp = "_ref_log_probs" in examples and any(x is not None for x in examples["_ref_log_probs"])
         for i in range(len(examples["_prompt"])):
             if len(examples["_prompt"][i]) % 2 != 1 or len(examples["_response"][i]) != 1:
                 logger.warning_rank0(
@@ -112,6 +113,14 @@ class SupervisedDatasetProcessor(DatasetProcessor):
             model_inputs["videos"].append(examples["_videos"][i])
             model_inputs["audios"].append(examples["_audios"][i])
             model_inputs["weight"].append(examples["_weight"][i] if examples["_weight"][i] is not None else 1.0)
+            if has_ref_lp:
+                rlp = examples["_ref_log_probs"][i]
+                seq_len = len(input_ids)
+                if len(rlp) >= seq_len:
+                    rlp = rlp[:seq_len]
+                else:
+                    rlp = rlp + [0.0] * (seq_len - len(rlp))
+                model_inputs["ref_log_probs"].append(rlp)
         return model_inputs
 
     def print_data_example(self, example: dict[str, list[int]]) -> None:

@@ -38,6 +38,7 @@ class DatasetAttr:
     folder: Optional[str] = None
     num_samples: Optional[int] = None
     weight: Optional[str] = None # sample level weight
+    ref_log_probs: Optional[str] = None  # pre-computed ref model log probs (per-token)
     # common columns
     system: Optional[str] = None
     tools: Optional[str] = None
@@ -78,6 +79,7 @@ class DatasetAttr:
         self.set_attr("folder", attr)
         self.set_attr("num_samples", attr)
         self.set_attr("weight", attr)
+        self.set_attr("ref_log_probs", attr)
 
         if "columns" in attr:
             column_names = ["prompt", "query", "response", "history", "messages", "system", "tools"]

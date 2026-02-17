@@ -128,6 +128,7 @@ class AlpacaDatasetConverter(DatasetConverter):
             "_videos": self._find_medias(example[self.dataset_attr.videos]) if self.dataset_attr.videos else None,
             "_audios": self._find_medias(example[self.dataset_attr.audios]) if self.dataset_attr.audios else None,
             "_weight": example[self.dataset_attr.weight] if self.dataset_attr.weight else None,
+            "_ref_log_probs": example[self.dataset_attr.ref_log_probs] if self.dataset_attr.ref_log_probs else None,
         }
         return output
 
@@ -225,6 +226,7 @@ class SharegptDatasetConverter(DatasetConverter):
             "_videos": self._find_medias(example[self.dataset_attr.videos]) if self.dataset_attr.videos else None,
             "_audios": self._find_medias(example[self.dataset_attr.audios]) if self.dataset_attr.audios else None,
             "_weight": example[self.dataset_attr.weight] if self.dataset_attr.weight else None,
+            "_ref_log_probs": example[self.dataset_attr.ref_log_probs] if self.dataset_attr.ref_log_probs else None,
         }
         return output
 

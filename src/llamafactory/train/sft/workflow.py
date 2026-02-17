@@ -23,7 +23,7 @@ from ...extras.logging import get_logger
 from ...extras.misc import calculate_tps
 from ...extras.ploting import plot_loss
 from ...model import load_model, load_tokenizer
-from ..trainer_utils import create_modelcard_and_push
+from ..trainer_utils import create_modelcard_and_push, create_ref_model
 from .metric import ComputeAccuracy, ComputeSimilarity, eval_logit_processor
 from .trainer import CustomSeq2SeqTrainer
 
@@ -78,9 +78,15 @@ def run_sft(
     gen_kwargs["eos_token_id"] = [tokenizer.eos_token_id] + tokenizer.additional_special_tokens_ids
     gen_kwargs["pad_token_id"] = tokenizer.pad_token_id
 
+    # Create ref_model for online token weighting (if ref_model is specified for SFT)
+    ref_model = None
+    if finetuning_args.use_ref_model:
+        ref_model = create_ref_model(model_args, finetuning_args)
+
     # Initialize our Trainer
     trainer = CustomSeq2SeqTrainer(
         model=model,
+        ref_model=ref_model,
         args=training_args,
         finetuning_args=finetuning_args,
         data_collator=data_collator,

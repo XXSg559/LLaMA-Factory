@@ -227,7 +227,23 @@ class SFTDataCollatorWith4DAttentionMask(MultiModalDataCollatorForSeq2Seq):
     compute_dtype: "torch.dtype" = torch.float32
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, "torch.Tensor"]:
+        # Extract ref_log_probs before parent collator (offline token weighting)
+        has_ref_log_probs = len(features) > 0 and "ref_log_probs" in features[0]
+        if has_ref_log_probs:
+            ref_log_probs_list = [f.pop("ref_log_probs") for f in features]
+
         features = super().__call__(features)
+
+        # Manually pad ref_log_probs with 0.0 to match input_ids length
+        if has_ref_log_probs:
+            max_len = features["input_ids"].size(1)
+            padded = []
+            for rlp in ref_log_probs_list:
+                rlp = torch.tensor(rlp, dtype=torch.float32) if not isinstance(rlp, torch.Tensor) else rlp
+                pad_len = max_len - len(rlp)
+                padded.append(F.pad(rlp, (0, pad_len), value=0.0))
+            features["ref_log_probs"] = torch.stack(padded)
+
         if self.block_diag_attn and self.attn_implementation != "flash_attention_2":
             features["attention_mask"] = prepare_4d_attention_mask(features["attention_mask"], self.compute_dtype)
 

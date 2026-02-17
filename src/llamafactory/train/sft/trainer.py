@@ -54,6 +54,7 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
         self,
         finetuning_args: "FinetuningArguments",
         processor: Optional["ProcessorMixin"],
+        ref_model=None,
         gen_kwargs: Optional[dict[str, Any]] = None,
         **kwargs,
     ) -> None:
@@ -82,6 +83,24 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
             self.accelerator.clip_grad_norm_ = MethodType(clip_grad_norm_old_version, self.accelerator)
             self.add_callback(BAdamCallback)
 
+        # Token-level weighting: prepare ref_model (online mode)
+        # sum_over_time=True: sample-level weight (avg ρ over tokens, then exp) — iw_sft default
+        # sum_over_time=False: token-level weight (exp(ρ) per token) — per-token reweighting
+        self.sum_over_time = False
+        self.ref_model = ref_model
+        if self.ref_model is not None:
+            if self.is_deepspeed_enabled:
+                if not (
+                    getattr(ref_model, "is_loaded_in_8bit", False)
+                    or getattr(ref_model, "is_loaded_in_4bit", False)
+                ):
+                    self.ref_model = self._prepare_deepspeed(self.ref_model)
+            else:
+                self.ref_model = self.accelerator.prepare_model(
+                    self.ref_model, evaluation_mode=True
+                )
+                self.ref_model.eval()
+
     @override
     def create_optimizer(self) -> "torch.optim.Optimizer":
         if self.optimizer is None:
@@ -101,119 +120,90 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
             return torch.utils.data.SequentialSampler(self.train_dataset)
 
         return super()._get_train_sampler(*args, **kwargs)
-    @override
-    def get_batch_samples(self, epoch_iterator, num_batches, device):
-        
-        batch_samples, num_items_in_batch = super().get_batch_samples(epoch_iterator, num_batches, device)
-
-        batch_samples = []
-        num_items_in_batch = None
-
-        for _ in range(num_batches):
-            try:
-                batch_samples.append(next(epoch_iterator))
-            except StopIteration:
-                break
-
-        count_num_items_in_batch = (
-            len(batch_samples) > 0
-            and "labels" in batch_samples[0]
-            and (
-                # num_items_in_batch is passed to model forward
-                # https://github.com/huggingface/transformers/blob/v4.49.0/src/transformers/trainer.py#L3757
-                self.model_accepts_loss_kwargs
-                # num_items_in_batch is passed to compute_loss_func
-                # https://github.com/huggingface/transformers/blob/v4.49.0/src/transformers/trainer.py#L3773
-                or self.compute_loss_func is not None
-                # num_items_in_batch is also verified if (self.model_accepts_loss_kwargs or self.compute_loss_func)
-                # https://github.com/huggingface/transformers/blob/v4.49.0/src/transformers/trainer.py#L3790
-            )
-        )
-        if count_num_items_in_batch:
-            try:
-                total_sum_for_batch = 0 # 使用一个新变量来累加
-                
-                # 核心逻辑：遍历所有的 micro-batch
-                for batch in batch_samples:
-                    # logger.info_rank0(f"{batch.keys()}")
-                    # 检查当前这个 micro-batch 是否有权重
-                    if "weight" in batch and batch["weight"] is not None:
-                        # --- A. 有权重的情况 ---
-                        weights = batch["weight"]
-                        labels = batch["labels"]
-                        
-                        # 创建掩码，确保只计算有效token
-                        mask = (labels != -100)
-                        
-                        if weights.dim() > 1: # 逐token权重 (2D)
-                            # 只对有效token位置的权重求和
-                            total_sum_for_batch += weights[mask].sum()
-                        else: # 样本级权重 (1D)
-                            num_tokens_per_sample = mask.sum(dim=1)
-                            weight_sum_per_sample = weights.to(num_tokens_per_sample.device) * num_tokens_per_sample
-                            total_sum_for_batch += weight_sum_per_sample.sum()
-
-                    else:
-                        # --- B. 没有权重的情况 ---
-                        # 直接计算有效token的数量
-                        total_sum_for_batch += (batch["labels"].ne(-100)).sum()
-                
-                # 将最终计算出的总和赋值给 num_items_in_batch
-                num_items_in_batch = total_sum_for_batch
-
-            except (TypeError, AttributeError, KeyError) as e:
-                # 增加更具体的错误捕获
-                print(f"Warning: Failed to compute weighted num_items_in_batch. Error: {e}")
-                num_items_in_batch = None # 出错时回退
-
-        if num_items_in_batch is not None:
-            if self.args.average_tokens_across_devices:
-                num_items_in_batch = self.accelerator.gather(num_items_in_batch).sum()
-
-            if torch.is_tensor(num_items_in_batch):
-                num_items_in_batch = num_items_in_batch.to(device)
-
-                if self.args.n_gpu > 1 and num_items_in_batch.dim() == 0:
-                    # In the DataParallel case, convert the scalar tensor into a 1-dim tensor
-                    num_items_in_batch = num_items_in_batch.unsqueeze(0)
-        import json
-        for i in range(batch['labels'].shape[0]):
-            last_valid_token_idx = (batch['labels'][i] != -100).nonzero(as_tuple=True)[0].max()
-            padding_start_idx = last_valid_token_idx + 1
-            logger.info_rank0(f"\n\n\n\n")
-            logger.info_rank0(f"Sample {i}: Last valid token index: {last_valid_token_idx}, Padding start index: {padding_start_idx}")
-            
-            logger.info_rank0(f"Sample {i}: Last Weight: {batch['weight'][i, last_valid_token_idx] if last_valid_token_idx < batch['weight'].shape[1] else 'N/A'}")
-            logger.info_rank0(f"Sample {i}: Padding Weight: {batch['weight'][i, padding_start_idx:] if padding_start_idx < batch['weight'].shape[1] else 'N/A'}")
-            logger.info_rank0(f"\n\n\n\n")
-            if self.state.global_step == 0 and self.accelerator.is_main_process:
-                output_dir = "/afh/debug_alignment_logs" # 建议用一个更具描述性的目录名
-                os.makedirs(output_dir, exist_ok=True)
-                
-                logger.info_rank0({"message": f"Saving alignment debug files to {output_dir}"})
-                
-                
-                for i in range(batch['labels'].shape[0]):
-                    file_path = os.path.join(output_dir, f"sample_{i}_batch_0_step_0.json")
-                    with open(file_path, "w") as f:
-                        json.dump({
-                        "labels": batch["labels"][i].tolist(),
-                        "weight": batch["weight"][i].tolist(), # 假设weights键存在
-                        }, f, indent=2)
-
-            # 验证最后一个有效token的权重不是0 (除非样本权重本身是0)
-            if batch["weight"][i, last_valid_token_idx] == 0:
-                logger.info_rank0(f"Warning: Weight for the last valid token in sample {i} is zero.")
-                
-            # 验证padding区域的权重都是0
-            if padding_start_idx < batch["weight"].shape[1]:
-                assert torch.all(batch["weight"][i, padding_start_idx:] == 0), \
-                    f"Weights in padding area are not zero for sample {i}!"
-        return None, None
-        return batch_samples, num_items_in_batch
     
+    
+    def _prepare_deepspeed(self, model):
+        import deepspeed
+        from copy import deepcopy
+
+        deepspeed_plugin = self.accelerator.state.deepspeed_plugin
+        config_kwargs = deepcopy(deepspeed_plugin.deepspeed_config)
+        if model is not None and hasattr(model, "config"):
+            hidden_size = (
+                max(model.config.hidden_sizes)
+                if getattr(model.config, "hidden_sizes", None)
+                else getattr(model.config, "hidden_size", None)
+            )
+            if hidden_size is not None and config_kwargs["zero_optimization"]["stage"] == 3:
+                config_kwargs.update(
+                    {
+                        "zero_optimization.reduce_bucket_size": hidden_size * hidden_size,
+                        "zero_optimization.stage3_param_persistence_threshold": 10 * hidden_size,
+                        "zero_optimization.stage3_prefetch_bucket_size": 0.9 * hidden_size * hidden_size,
+                    }
+                )
+        if config_kwargs["zero_optimization"]["stage"] != 3:
+            config_kwargs["zero_optimization"]["stage"] = 0
+        model, *_ = deepspeed.initialize(model=model, config=config_kwargs)
+        model.eval()
+        return model
+
+    @torch.no_grad()
+    def _compute_token_weight(self, inputs, outputs, labels, ref_log_probs_cached=None):
+        """
+        Compute importance weights from ref model.
+        Supports online (self.ref_model) and offline (ref_log_probs_cached) modes.
+
+        sum_over_time=True  (sample-level): avg rho over tokens -> exp -> clamp  → [bsz]
+        sum_over_time=False (token-level):  exp(rho) per token  -> clamp          → [bsz, seq_len-1]
+        """
+        shift_labels = labels[:, 1:].clone()
+        padding_mask = shift_labels.eq(-100)
+        shift_labels[padding_mask] = 0
+
+        # ---- ref_log_probs ----
+        if ref_log_probs_cached is not None:
+            ref_lp = ref_log_probs_cached[:, 1:]  # [bsz, seq_len-1]
+        elif self.ref_model is not None:
+            ref_outputs = self.ref_model(
+                input_ids=inputs["input_ids"],
+                attention_mask=inputs["attention_mask"],
+                use_cache=False,
+            )
+            ref_logits = ref_outputs.logits if hasattr(ref_outputs, "logits") else ref_outputs[0]
+            ref_logits = ref_logits[:, :-1, :].float()
+            ref_log_probs_full = F.log_softmax(ref_logits, dim=-1)
+            ref_lp = ref_log_probs_full.gather(dim=-1, index=shift_labels.unsqueeze(-1)).squeeze(-1)
+            del ref_logits, ref_log_probs_full, ref_outputs
+        else:
+            return None
+
+        # ---- student log probs (from existing forward, no extra compute) ----
+        student_logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
+        student_logits = student_logits[:, :-1, :].float()
+        student_log_probs = F.log_softmax(student_logits, dim=-1)
+        student_lp = student_log_probs.gather(dim=-1, index=shift_labels.unsqueeze(-1)).squeeze(-1)
+
+        # ---- rho = log pi_theta - log pi_ref ----
+        rho = student_lp - ref_lp  # [bsz, seq_len-1]
+
+        if self.sum_over_time:
+            # Sample-level: average ρ over valid tokens, then exp → one weight per sample
+            rho[padding_mask] = 0.0
+            num_valid = (~padding_mask).sum(dim=-1).clamp(min=1)
+            avg_rho = rho.sum(dim=-1) / num_valid       # [bsz]
+            w = torch.exp(avg_rho)
+            w = torch.clamp(w, 0.2, 1.8)                # [bsz]
+        else:
+            # Token-level: exp(ρ) per token → one weight per token
+            w = torch.exp(rho)
+            w = torch.clamp(w, 0.2, 1.8)                # [bsz, seq_len-1]
+            w[padding_mask] = 1.0                        # neutral weight for padding
+
+        return w
+
     @override
-    def compute_loss(self, model, inputs,return_outputs=False, num_items_in_batch=None, *args, **kwargs):
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None, *args, **kwargs):
 
         # inputs_for_first_call = inputs.copy()
         # original_labels = inputs.get("labels")
@@ -275,14 +265,39 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
             labels = inputs.pop("labels")
         else:
             labels = None
+
+        # Pop ref_log_probs before model forward (offline mode, avoid passing to model)
+        ref_log_probs_cached = inputs.pop("ref_log_probs", None)
+
         if self.model_accepts_loss_kwargs:
             loss_kwargs = {}
             if num_items_in_batch is not None:
                 loss_kwargs["num_items_in_batch"] = num_items_in_batch
             inputs = {**inputs, **loss_kwargs}
-        # logger.info_rank0(f"Inputs: {inputs.keys()}")
-        # ['input_ids', 'attention_mask', 'weight', 'num_items_in_batch']
         outputs = model(**inputs)
+
+        # Importance weighting: compute W_token and merge into weight
+        if labels is not None and num_items_in_batch is not None:
+            w_token = self._compute_token_weight(inputs, outputs, labels, ref_log_probs_cached)
+            if w_token is not None:
+                if w_token.dim() == 2:
+                    # Token-level: [bsz, seq_len-1] → pad to [bsz, seq_len] to align with loss
+                    w_token = F.pad(w_token, (0, 1), value=1.0)
+                    if "weight" in inputs:
+                        # sample weight [bsz] → [bsz, 1], broadcast multiply
+                        sample_w = inputs["weight"]
+                        if sample_w.dim() == 1:
+                            sample_w = sample_w.unsqueeze(1)
+                        inputs["weight"] = sample_w * w_token   # [bsz, seq_len]
+                    else:
+                        inputs["weight"] = w_token
+                else:
+                    # Sample-level: [bsz]
+                    if "weight" in inputs:
+                        inputs["weight"] = inputs["weight"] * w_token
+                    else:
+                        inputs["weight"] = w_token
+
         # Save past state if it exists
         # TODO: this needs to be fixed and made cleaner later.
         if self.args.past_index >= 0:
@@ -344,6 +359,9 @@ class CustomSeq2SeqTrainer(Seq2SeqTrainer):
             labels = inputs.pop("labels", None)
         else:
             labels = inputs.get("labels")
+
+        # Remove ref_log_probs to avoid passing to model during evaluation
+        inputs.pop("ref_log_probs", None)
 
         loss, generated_tokens, _ = super().prediction_step(
             model, inputs, prediction_loss_only=prediction_loss_only, ignore_keys=ignore_keys, **gen_kwargs
